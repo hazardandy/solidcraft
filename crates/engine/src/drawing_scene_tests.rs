@@ -8383,6 +8383,131 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
     assert!(mark.is_some_and(|g| g.items.iter().any(|i| matches!(i, Item::Text(_)))), "with the letter");
 }
 
+/// The strokes and fills of `group` (a view's mark on its parent), and how many texts it has.
+fn mark_parts(group: &Group) -> (Vec<(Vec<Seg2>, f64, bool)>, Vec<Region2>, usize) {
+    let mut strokes = Vec::new();
+    let mut fills = Vec::new();
+    let mut texts = 0;
+    for item in &group.items {
+        match item {
+            Item::Stroke { path, width_mm, pattern, .. } => strokes.push((path.clone(), *width_mm, pattern.is_some())),
+            Item::Fill { region } => fills.push(region.clone()),
+            Item::Text(_) => texts += 1,
+            Item::Picture(_) => {}
+        }
+    }
+    (strokes, fills, texts)
+}
+
+/// Whether `region`'s outline has a corner at `p`.
+fn has_corner(region: &Region2, p: Vec2) -> bool {
+    region.outer.segs.iter().any(|seg| (seg.start() - p).len() < 1e-9)
+}
+
+/// A section view's cutting line on its parent (#13046): `drawing.view.section` across the block's
+/// front view (1:2, its plane's (50, 10) at (150, 150)) from (-10, 10) to (110, 10), its arrows
+/// down. The front shows, as the section view's mark, a narrow chain line from (120, 150) to
+/// (180, 150), wide for 6 mm at each end, an 8 mm arrow down from each end, tips at (120, 142) and
+/// (180, 142), and the section's letter under each tip; the section's label reads SECTION A–A. With
+/// its letter hidden, the parent shows none of it.
+#[test]
+fn a_section_view_draws_its_cutting_line_arrows_and_letters_on_its_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [150.0, 60.0]}}));
+    let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    assert_eq!(made["letter"], json!("A"), "{made}");
+    assert_eq!(s.drawing("test").unwrap().label_text(cut).as_deref(), Some("SECTION A\u{2013}A"));
+    let scene = built(&s, sheet);
+    let marks: Vec<&Group> = scene.scene.groups.iter().filter(|g| g.object == cut && g.kind == ObjectKind::ViewLabel).collect();
+    // The label above the section, and the mark on the front.
+    let mark = marks.iter().find(|g| g.items.iter().any(|i| matches!(i, Item::Stroke { .. }))).expect("the cutting line on the parent");
+    let (strokes, fills, texts) = mark_parts(mark);
+    let (narrow, wide) = (LineKind::Thin.width_mm(LineGroup::DEFAULT), LineKind::Visible.width_mm(LineGroup::DEFAULT));
+    let (a, b) = (Vec2::new(120.0, 150.0), Vec2::new(180.0, 150.0));
+    let line = |p: Vec2, q: Vec2| move |seg: &Seg2| (seg.start() - p).len() < 1e-9 && (seg.end() - q).len() < 1e-9;
+    let chain: Vec<_> = strokes.iter().filter(|(_, width, dashed)| *dashed && *width == narrow).collect();
+    assert_eq!(chain.len(), 1, "{strokes:?}");
+    assert!(matches!(chain[0].0.as_slice(), [seg] if line(a, b)(seg)), "{chain:?}");
+    let wides: Vec<&Seg2> = strokes.iter().filter(|(_, width, dashed)| !dashed && *width == wide).flat_map(|(path, ..)| path).collect();
+    assert_eq!(wides.len(), 2, "{strokes:?}");
+    assert!(wides.iter().any(|seg| line(a, a + Vec2::new(6.0, 0.0))(seg)), "{wides:?}");
+    assert!(wides.iter().any(|seg| line(b, b - Vec2::new(6.0, 0.0))(seg)), "{wides:?}");
+    // Two arrows down: their shafts from the line's ends, their filled heads at the tips.
+    let (tip_a, tip_b) = (a - Vec2::new(0.0, 8.0), b - Vec2::new(0.0, 8.0));
+    assert_eq!(fills.len(), 2, "{fills:?}");
+    assert!(fills.iter().any(|f| has_corner(f, tip_a)) && fills.iter().any(|f| has_corner(f, tip_b)), "{fills:?}");
+    let shafts = strokes.iter().filter(|(path, width, dashed)| {
+        !dashed && *width == narrow && path.iter().any(|seg| seg.start() == a || seg.end() == a || seg.start() == b || seg.end() == b)
+    });
+    assert_eq!(shafts.count(), 2, "{strokes:?}");
+    // The letter at each end, under its tip: wholly below it.
+    assert!(texts >= 2, "a letter at each end: {mark:?}");
+    let bounds = group_bounds(mark, &scene.scene.fonts);
+    assert!((bounds.min.y - (142.0 - 1.0 - 5.0)).abs() < 1.5, "the letters under the tips: {bounds:?}");
+    // With its letter hidden, the parent shows no cutting line.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(cut), "set": {"label": {"show_letter": false}}}));
+    let scene = built(&s, sheet);
+    assert!(
+        !scene
+            .scene
+            .groups
+            .iter()
+            .any(|g| g.object == cut && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Stroke { .. })))
+    );
+}
+
+/// An auxiliary view's arrow on its parent (#13044): an auxiliary view of the block's front view
+/// (50 x 10 on paper round (150, 150), so its top at 155) folded upward. In third angle it looks
+/// down from above, so the front shows an 8 mm arrow pointing down at it, its tip 4 mm above the
+/// front's boundary, at (150, 159), and the view's letter above its tail; in first angle the arrow
+/// points up from below, its tip at (150, 141).
+#[test]
+fn an_auxiliary_view_draws_its_viewing_arrow_on_its_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13044)).unwrap();
+    let kind = ViewKind::Auxiliary { parent: front, toward: [0.0, 1.0] };
+    let label = Some(solidcraft_doc::drawing::view::ViewLabel::new("B".into()));
+    let view = View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At([300.0, 220.0]),
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label,
+    };
+    d.add_views([Arc::new(view)]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    for (projection, tip, way) in [(Projection::Third, Vec2::new(150.0, 159.0), -1.0), (Projection::First, Vec2::new(150.0, 141.0), 1.0)] {
+        let mut d = (**s.drawing("test").unwrap()).clone();
+        d.projection = projection;
+        s.doc_mut().put_drawing(Arc::new(d));
+        let scene = built(&s, sheet);
+        let mark = scene
+            .scene
+            .groups
+            .iter()
+            .find(|g| g.object == id && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })));
+        let mark = mark.unwrap_or_else(|| panic!("{projection:?}: the arrow on the parent"));
+        let (strokes, fills, texts) = mark_parts(mark);
+        assert!(matches!(fills.as_slice(), [head] if has_corner(head, tip)), "{projection:?}: {fills:?}");
+        let tail = tip - Vec2::new(0.0, 8.0 * way);
+        assert!(
+            strokes.iter().any(|(path, ..)| path.iter().any(|seg| (seg.end() - tail).len() < 1e-9 || (seg.start() - tail).len() < 1e-9)),
+            "{projection:?}: {strokes:?}"
+        );
+        assert!(texts >= 1, "{projection:?}: with the letter");
+        let bounds = group_bounds(mark, &scene.scene.fonts);
+        // The letter beyond the tail, away from the parent.
+        let beyond = if way < 0.0 { bounds.max.y > tail.y + 1.0 } else { bounds.min.y < tail.y - 1.0 };
+        assert!(beyond, "{projection:?}: {bounds:?}");
+    }
+}
+
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
 /// same view; what isn't a region, a detail of a detail and a shaded detail are refused, or fail.
 #[test]

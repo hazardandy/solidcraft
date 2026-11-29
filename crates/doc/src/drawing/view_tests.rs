@@ -1074,6 +1074,28 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     d.validate().unwrap();
 }
 
+/// A section view's label is named `SECTION` and reads its letter twice, as its cutting line's two
+/// ends are named (`SECTION A–A`); words typed over are kept, and with none it reads `A–A`. Naming a
+/// view by its kind leaves a projected view's `VIEW`, and a section's words typed over.
+#[test]
+fn a_section_views_label_reads_section_and_its_letter_twice() {
+    let (mut d, mut id_source, [front, _, top]) = three();
+    let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    d.give_letter(top).unwrap();
+    d.give_letter(cut).unwrap();
+    assert_eq!(d.label_text(cut).as_deref(), Some("VIEW B\u{2013}B"), "named on its own only when asked");
+    d.name_by_kind(cut);
+    d.name_by_kind(top);
+    assert_eq!(d.label_text(cut).as_deref(), Some("SECTION B\u{2013}B"));
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A"));
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = String::new();
+    assert_eq!(d.label_text(cut).as_deref(), Some("B\u{2013}B"));
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = "CUT".into();
+    d.name_by_kind(cut);
+    assert_eq!(d.label_text(cut).as_deref(), Some("CUT B\u{2013}B"), "words typed over are kept");
+    d.validate().unwrap();
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]

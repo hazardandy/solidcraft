@@ -161,6 +161,12 @@ impl CuttingLine {
         self.arrows
     }
 
+    /// The way the arrows point, a unit square to the first segment, in the parent's plane: the way
+    /// the section view looks.
+    pub fn arrows_direction(&self) -> Vec2 {
+        self.first_way().1
+    }
+
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
     fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {

@@ -123,6 +123,8 @@ pub mod sketch;
 use marks::Mark;
 #[path = "drawing_scene_marks.rs"]
 mod marks;
+#[path = "drawing_scene_parent_marks.rs"]
+mod parent_marks;
 
 /// Eligible automatic-mark sources on one view, before exclusions.
 pub(crate) fn automatic_mark_candidates(s: &Session, view: u64) -> Result<Vec<solidcraft_doc::drawing::auto_marks::MarkCandidate>> {
@@ -1518,8 +1520,52 @@ struct SetLabel {
     /// Where its middle sits from its view's centre: none above the view ([`label_place`]).
     offset: Option<Vec2>,
     why: Option<String>,
-    /// A detail view's mark on its parent: its boundary and its letter.
-    mark: Option<DetailMark>,
+    /// What the view draws on its parent: a detail's boundary, a section's cutting line or an
+    /// auxiliary view's arrow, with its letter.
+    mark: Option<ParentMark>,
+}
+
+/// What a view draws on its parent, with its letter, so a reader finds where the view comes from.
+#[derive(Clone, Debug, PartialEq)]
+enum ParentMark {
+    Detail(DetailMark),
+    Section(SectionMark),
+    Auxiliary(AuxiliaryMark),
+}
+
+impl ParentMark {
+    fn parent(&self) -> u64 {
+        match self {
+            ParentMark::Detail(mark) => mark.parent,
+            ParentMark::Section(mark) => mark.parent,
+            ParentMark::Auxiliary(mark) => mark.parent,
+        }
+    }
+}
+
+/// What a section view draws on its parent: its cutting line, with arrows the way it looks and its
+/// letter at each end ([`parent_marks::cutting_line`]).
+#[derive(Clone, Debug, PartialEq)]
+struct SectionMark {
+    parent: u64,
+    line: solidcraft_doc::drawing::cutting_line::CuttingLine,
+    line_group: LineGroup,
+    letter: Group,
+    fonts: Vec<Font>,
+    half: Vec2,
+}
+
+/// What an auxiliary view draws on its parent: an arrow pointing at the parent the way the view
+/// looks, from the side its viewer is on (`from`, on the parent's paper), and its letter
+/// ([`parent_marks::viewing_arrow`]).
+#[derive(Clone, Debug, PartialEq)]
+struct AuxiliaryMark {
+    parent: u64,
+    from: Vec2,
+    line_group: LineGroup,
+    letter: Group,
+    fonts: Vec<Font>,
+    half: Vec2,
 }
 
 /// What a detail view draws on its parent: the outline of its region, thin, and its letter beside
@@ -1556,7 +1602,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
     let mut set = |(view, text, offset): (u64, String, Option<Vec2>)| {
         let (paper, half) = crate::drawing_note_paper::label_group(view, &text, &fonts);
         pending |= paper.pending;
-        let mark = detail_mark(d, view, &fonts);
+        let mark = parent_mark(d, view, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
         SetLabel { view, group: paper.group, fonts: paper.fonts, half, offset, why: paper.why, mark: mark.map(|(mark, _)| mark) }
     };
@@ -1564,22 +1610,36 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
     (labels, pending)
 }
 
-/// Detail view `view`'s mark on its parent, its letter set in `fonts`, and whether that text waits
-/// for a font: none for any other view, or one whose letter isn't shown.
-fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
+/// View `view`'s mark on its parent, its letter set in `fonts`, and whether that text waits for a
+/// font: a detail's boundary, a section's cutting line or an auxiliary view's arrow. None for any
+/// other view, or one whose letter isn't shown.
+fn parent_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(ParentMark, bool)> {
     let record = d.view(view)?;
-    let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
     let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
-    let mark = DetailMark {
-        parent: *parent,
-        boundary: boundary.geometry().ok()?,
-        scale: resolved.scale.value,
-        line_group: resolved.line_group.value,
-        letter: paper.group,
-        fonts: paper.fonts,
-        half,
+    let (letter, fonts, line_group) = (paper.group, paper.fonts, resolved.line_group.value);
+    let mark = match &record.kind {
+        ViewKind::Detail { parent, boundary } => ParentMark::Detail(DetailMark {
+            parent: *parent,
+            boundary: boundary.geometry().ok()?,
+            scale: resolved.scale.value,
+            line_group,
+            letter,
+            fonts,
+            half,
+        }),
+        ViewKind::Section { parent, line } => {
+            ParentMark::Section(SectionMark { parent: *parent, line: line.clone(), line_group, letter, fonts, half })
+        }
+        ViewKind::Auxiliary { parent, toward } => {
+            // Its viewer is on the side it sits on in third angle, and on the side away in first
+            // (`auxiliary_basis`).
+            let facing = if d.projection == Projection::First { -1.0 } else { 1.0 };
+            let from = Vec2::new(toward[0], toward[1]) * facing;
+            ParentMark::Auxiliary(AuxiliaryMark { parent: *parent, from, line_group, letter, fonts, half })
+        }
+        _ => return None,
     };
     Some((mark, paper.pending))
 }
@@ -1815,6 +1875,9 @@ impl Assembly {
     /// Adds `labels`, each by its view, after the views' annotations, so each keeps clear of its own
     /// view's ([`label_place`]), and gives each view its label's state.
     fn add_labels(&mut self, labels: &[SetLabel]) {
+        // Each view's boundary, centred on it, for the arrows outside a parent.
+        let boundaries: BTreeMap<u64, Aabb2> =
+            self.states.iter().zip(&self.around).filter_map(|(state, (_, boundary))| Some((state.view, (*boundary)?))).collect();
         for (at, (centre, boundary)) in std::mem::take(&mut self.around).into_iter().enumerate() {
             let Some(view) = self.states.get(at).map(|state| state.view) else { continue };
             let Some(label) = labels.iter().find(|label| label.view == view) else { continue };
@@ -1824,10 +1887,10 @@ impl Assembly {
                 state.label = Some(drawn);
             }
         }
-        // Every view is placed by now: each detail's mark on its parent.
+        // Every view is placed by now: each view's mark on its parent.
         for label in labels {
             if let Some(mark) = &label.mark {
-                self.add_mark(label.view, mark);
+                self.add_mark(label.view, mark, boundaries.get(&mark.parent()).copied());
             }
         }
     }
@@ -1852,9 +1915,46 @@ impl Assembly {
         }
     }
 
+    /// Adds view `view`'s `mark` on its parent, where the parent is drawn, its boundary `boundary`
+    /// (centred on it). Nothing is drawn while the parent isn't on the sheet, or the mark doesn't fit
+    /// it.
+    fn add_mark(&mut self, view: u64, mark: &ParentMark, boundary: Option<Aabb2>) {
+        match mark {
+            ParentMark::Detail(mark) => self.add_detail_mark(view, mark),
+            ParentMark::Section(mark) => self.add_section_mark(view, mark),
+            ParentMark::Auxiliary(mark) => self.add_auxiliary_mark(view, mark, boundary),
+        }
+    }
+
+    /// Adds section view `view`'s cutting line on its parent, where its points are on the parent's
+    /// plane: the line, its arrows and its letter beyond each arrow.
+    fn add_section_mark(&mut self, view: u64, mark: &SectionMark) {
+        let Some((frame, centre)) = self.placed.get(&mark.parent).copied() else { return };
+        let map = frame.paper_map();
+        let points: Vec<Vec2> = mark.line.points().iter().map(|p| map.apply(*p)).collect();
+        let (kind, arrows, looks) = (mark.line.kind(), mark.line.arrows(), mark.line.arrows_direction());
+        let Some(drawn) = parent_marks::cutting_line(&points, kind, arrows, looks, mark.half, mark.line_group) else { return };
+        let mut items = drawn.items;
+        for at in drawn.letters {
+            items.extend(moved(&mark.letter, at).items);
+        }
+        let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
+        let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+    }
+
+    /// Adds auxiliary view `view`'s arrow on its parent, outside the parent's `boundary` on the side
+    /// the view looks from, and its letter.
+    fn add_auxiliary_mark(&mut self, view: u64, mark: &AuxiliaryMark, boundary: Option<Aabb2>) {
+        let (Some((_, centre)), Some(boundary)) = (self.placed.get(&mark.parent).copied(), boundary) else { return };
+        let Some((mut items, letter)) = parent_marks::viewing_arrow(boundary, mark.from, mark.half, mark.line_group) else { return };
+        items.extend(moved(&mark.letter, letter).items);
+        let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
+        let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+    }
+
     /// Adds detail view `view`'s `mark` on its parent, where the parent is drawn: its outline and its
     /// letter. Nothing is drawn while the parent isn't on the sheet, or the region doesn't fit it.
-    fn add_mark(&mut self, view: u64, mark: &DetailMark) {
+    fn add_detail_mark(&mut self, view: u64, mark: &DetailMark) {
         let Some((frame, centre)) = self.placed.get(&mark.parent).copied() else { return };
         let Ok(detail) = solidcraft_geom::drawing_detail::Detail::new(&frame, mark.boundary, mark.scale, Vec2::ZERO) else { return };
         let Ok(anchor) = detail.label_anchor(MARK_DIRECTION, MARK_GAP_MM) else { return };
