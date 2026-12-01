@@ -1383,6 +1383,37 @@ mod tests {
         let (read, model) = crate::read_design_with_model(&signed).unwrap();
         assert!(model.is_none(), "a signed design is evaluated from its timeline");
         assert_eq!(read.name, "Plate");
+
+        // Nor from the model store (#19123): a signed file without a model of its own takes
+        // none from an entry for its document, by any of the readers that use the store.
+        let dir = std::env::temp_dir().join(format!("solidcraft-signed-store-{}", std::process::id()));
+        let store = crate::ModelStore::new(dir.join("models"));
+        store.keep(&unsigned).unwrap();
+        let bare = crate::write_design_container_with_provenance(
+            &doc,
+            crate::DesignCompression::Fast,
+            None,
+            None,
+            None,
+            &save(Some(SignatureSource::Cose(&signer)), &chain, None, None),
+        )
+        .unwrap();
+        let mut reader = crate::DesignContainerReader::new(Cursor::new(&bare[..])).unwrap();
+        assert!(!reader.has_model_cache() && reader.has_provenance());
+        let document = reader.reader.document(1 << 20).unwrap();
+        assert!(store.read_current(&document, true).is_some(), "the store has a model for this document");
+        assert!(reader.geometry_or_stored(Some(&store)).is_none(), "a linked signed design");
+        assert!(crate::read_design_with_model_or_stored(&bare, Some(&store)).unwrap().1.is_none());
+        let path = dir.join("signed.sc");
+        std::fs::write(&path, &bare).unwrap();
+        let shown = path.to_string_lossy().into_owned();
+        assert!(crate::read_design_file_with_store(&shown, None::<fn(crate::DesignPreview)>, Some(&store)).unwrap().1.is_none());
+        let once = crate::read_design_file_once_with_store(&shown, None::<fn(crate::DesignPreview)>, false, Some(&store)).unwrap();
+        assert!(once.signed && once.model.is_none() && once.stale.is_none());
+        // The same document unsigned and without a model does take it.
+        let plain = crate::write_design_container_with_cache(&doc, crate::DesignCompression::Fast, None, None).unwrap();
+        assert!(crate::read_design_with_model_or_stored(&plain, Some(&store)).unwrap().1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

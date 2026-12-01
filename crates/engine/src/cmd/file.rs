@@ -2891,9 +2891,18 @@ fn keep_in_model_store(
         };
         match kept {
             Err(why) => *note = Some(format!("Model not kept in the model store: {why}; opening this design will rebuild its model.")),
-            Ok(()) => notes.extend(
-                errored_cache_note(s).map(|partial| partial.replace("Model cache saved partially", "Model kept in the model store partially")),
-            ),
+            Ok(()) => {
+                // As a save into the file says it (`partial_save_cache_note`): bodies the encoder
+                // left out, and features with errors.
+                let unstorable = solidcraft_io::take_last_cache_partial().map(|note| format!("Model cache saved partially: {note}."));
+                let partial = match (errored_cache_note(s), unstorable) {
+                    (Some(errored), Some(unstorable)) => {
+                        Some(format!("{unstorable} {}", errored.strip_prefix("Model cache saved partially: ").unwrap_or(&errored)))
+                    }
+                    (note, other) => note.or(other),
+                };
+                notes.extend(partial.map(|partial| partial.replace("Model cache saved partially", "Model kept in the model store partially")));
+            }
         }
     } else if let Err(e) = store.keep(bytes) {
         log::info!("{path}: the model was not kept in the model store: {e}");

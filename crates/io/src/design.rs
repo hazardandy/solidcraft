@@ -1027,9 +1027,10 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::read_geometry_with(&mut self.reader, &document).ok()
     }
 
-    /// [`Self::geometry`], or else the model `store` keeps for this document ([`ModelStore`]).
+    /// [`Self::geometry`], or else the model `store` keeps for this document ([`ModelStore`]). A
+    /// signed container takes nothing from the store: its signature does not cover a cache.
     pub fn geometry_or_stored(&mut self, store: Option<&ModelStore>) -> Option<solidcraft_doc::SavedModel> {
-        self.geometry().or_else(|| store?.read_current(&self.reader.document(16 << 20).ok()?, true))
+        self.geometry().or_else(|| if self.has_provenance() { None } else { store?.read_current(&self.reader.document(16 << 20).ok()?, true) })
     }
 
     /// Consume the reader, resolving every required blob before returning a document.
@@ -1215,7 +1216,10 @@ pub fn read_design_file_with_store(
     if is_container_source(&mut source)? {
         let mut reader = DesignContainerReader::new(source)?;
         // A design with its model opens without a picture first: the model is the session.
-        let model = reader.geometry_before_document().or_else(|| store?.read_current(&reader.reader.document(16 << 20).ok()?, false));
+        let model = reader.geometry_before_document().or_else(|| {
+            // A signed container takes nothing from the store: its signature does not cover a cache.
+            if reader.has_provenance() { None } else { store?.read_current(&reader.reader.document(16 << 20).ok()?, false) }
+        });
         if let Some(notify) = notify
             && model.is_none()
             && let Ok(preview) = read_preview(&mut reader.reader)
